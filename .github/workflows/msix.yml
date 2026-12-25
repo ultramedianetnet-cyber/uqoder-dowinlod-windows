@@ -1,0 +1,116 @@
+name: UQoder MSIX
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/msix.yml']
+  workflow_dispatch:
+    inputs:
+      identity:
+        description: Package/Identity/Name
+        required: true
+      publisher:
+        description: Package/Identity/Publisher
+        required: true
+      display:
+        description: Package/Properties/PublisherDisplayName
+        required: true
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Retrieve verified standalone executable
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v1.0.0 -p UQoderMS-1.0.0-x64.exe
+          if ((Get-FileHash UQoderMS-1.0.0-x64.exe).Hash -ne '4a873f4604208d082855a91e0608e0b6b580bca30ae6d05c48b42a6800211a3f') { throw 'Unexpected binary' }
+          New-Item -Type Directory -Path pkg\Assets -Force
+          Copy-Item UQoderMS-1.0.0-x64.exe pkg\UQoderMS.exe
+      - name: Prepare logo and package manifest
+        shell: pwsh
+        env:
+          ID_NAME: ${{ inputs.identity }}
+          ID_PUBLISHER: ${{ inputs.publisher }}
+          ID_DISPLAY: ${{ inputs.display }}
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $ico=[IO.File]::ReadAllBytes((Resolve-Path UQoder.ico).Path)
+          $offset=[BitConverter]::ToInt32($ico,18)
+          $length=[BitConverter]::ToInt32($ico,14)
+          $stream=[IO.MemoryStream]::new($ico,$offset,$length)
+          $image=[Drawing.Image]::FromStream($stream)
+          foreach ($size in 44,50,150) {
+            $bitmap=[Drawing.Bitmap]::new($size,$size)
+            $g=[Drawing.Graphics]::FromImage($bitmap)
+            $g.InterpolationMode='HighQualityBicubic'
+            $g.DrawImage($image,0,0,$size,$size)
+            $bitmap.Save("$PWD\pkg\Assets\Logo$size.png",[Drawing.Imaging.ImageFormat]::Png)
+            $g.Dispose(); $bitmap.Dispose()
+          }
+          $image.Dispose(); $stream.Dispose()
+          $id='UQoderMS.Desktop.Preview'
+          $pub='CN=UQoder MS Preview'
+          $display='UQoder MS Preview'
+          $mode='Preview'
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            if (!$env:ID_NAME -or !$env:ID_PUBLISHER -or !$env:ID_DISPLAY) {throw 'Store identity missing'}
+            $id=[Security.SecurityElement]::Escape($env:ID_NAME.Trim())
+            $pub=[Security.SecurityElement]::Escape($env:ID_PUBLISHER.Trim())
+            $display=[Security.SecurityElement]::Escape($env:ID_DISPLAY.Trim())
+            $mode='Store'
+          }
+          @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+            <Identity Name="$id" Publisher="$pub" Version="1.0.0.0" ProcessorArchitecture="x64" />
+            <Properties><DisplayName>UQoder MS</DisplayName><PublisherDisplayName>$display</PublisherDisplayName><Logo>Assets\Logo50.png</Logo></Properties>
+            <Dependencies><TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.20348.0" /></Dependencies>
+            <Resources><Resource Language="uz-Latn-UZ" /></Resources>
+            <Applications>
+              <Application Id="UQoderMS" Executable="UQoderMS.exe" EntryPoint="Windows.FullTrustApplication">
+                <uap:VisualElements DisplayName="UQoder MS" Description="UQoder MS ijtimoiy tarmog‘i" BackgroundColor="transparent" Square150x150Logo="Assets\Logo150.png" Square44x44Logo="Assets\Logo44.png" />
+              </Application>
+            </Applications>
+            <Capabilities><rescap:Capability Name="runFullTrust" /></Capabilities>
+          </Package>
+          "@ | Set-Content pkg\AppxManifest.xml -Encoding utf8
+          "PACKAGE_NAME=UQoderMS-$mode-1.0.0-x64.msix" >> $env:GITHUB_ENV
+      - name: Pack and unpack with Windows SDK
+        shell: pwsh
+        run: |
+          $tool=Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$tool) {throw 'Missing Windows SDK'}
+          & $tool.FullName pack /d pkg /p $env:PACKAGE_NAME /o
+          if ($LASTEXITCODE) {throw 'MSIX packaging failed'}
+          & $tool.FullName unpack /p $env:PACKAGE_NAME /d check /o
+          if ($LASTEXITCODE) {throw 'MSIX extraction failed'}
+          foreach ($path in 'UQoderMS.exe','Assets\Logo44.png','Assets\Logo50.png','Assets\Logo150.png') {
+            if ((Get-FileHash "check\$path").Hash -ne (Get-FileHash "pkg\$path").Hash) {throw $path}
+          }
+          Get-FileHash $env:PACKAGE_NAME | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UQoderMS-MSIX
+          path: '*.msix'
+          if-no-files-found: error
+  preview:
+    needs: package
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: UQoderMS-MSIX
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum *.msix > SHA256SUMS.txt
+          gh release create msix-preview-1.0.0 *.msix SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title 'UQoder MS Desktop · MSIX Preview 1.0.0' --notes 'Unsigned x64 preview with temporary identity. Not ready for installation or Store submission. Use UQoder MSIX > Run workflow with the three Partner Center values for a Store package. Requires Microsoft Edge and internet.'
