@@ -1,0 +1,58 @@
+name: Windows x64
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 build.py && python3 verify.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: out/*.exe
+  test:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - shell: pwsh
+        run: |
+          $setup=(Resolve-Path .\UQoderMS-Setup-1.0.0-x64.exe).Path
+          $exe="$env:LOCALAPPDATA\UQoderMS.Desktop\UQoderMS.exe"
+          function Test-SetupStep([string]$flags) {
+            $job=Start-Process -FilePath $setup -ArgumentList $flags -PassThru
+            if (!$job.WaitForExit(30000) -or $job.ExitCode -ne 0) {throw "Failed $flags"}
+          }
+          Test-SetupStep '/S'
+          if ((Get-FileHash $exe).Hash -ne (Get-FileHash .\UQoderMS-1.0.0-x64.exe).Hash) {throw 'Wrong app'}
+          $shell=New-Object -ComObject WScript.Shell
+          foreach ($folder in 'Desktop','Programs') {
+            $lnk=Join-Path ([Environment]::GetFolderPath($folder)) 'UQoder MS Desktop.lnk'
+            if ($shell.CreateShortcut($lnk).TargetPath -ne $exe) {throw "Bad shortcut $lnk"}
+          }
+          Test-SetupStep '/remove /S'
+          if (Test-Path $exe) {throw 'Removal failed'}
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          sha256sum *.exe > SHA256SUMS.txt
+          gh release create v1.0.0 *.exe SHA256SUMS.txt --repo "$REPO" --target "$SHA" --title 'UQoder MS Desktop 1.0.0' --notes 'Windows x64. Requires internet and Microsoft Edge. Unsigned. Run Setup again to uninstall.'
