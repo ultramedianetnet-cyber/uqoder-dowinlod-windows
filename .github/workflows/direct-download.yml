@@ -1,0 +1,44 @@
+name: Verify direct installer URL
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/direct-download.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy the tested release installer without modifying it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          file=UQoderMS-Setup-1.0.0-x64.exe
+          target=downloads/1.0.0/$file
+          digest=eef296ce0d1dd288afc28de49cec7f500c5c5a3a8c6848cffa7a66ab9b9296d6
+          if [ ! -e "$target" ]; then
+            gh release download v1.0.0 --pattern "$file" --dir downloads/1.0.0
+          fi
+          echo "$digest  $target" | sha256sum -c -
+          git add -- "$target"
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Host verified UQoder MS 1.0.0 installer for direct downloads'
+            git push origin HEAD:main
+          fi
+          url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$(git rev-parse HEAD)/$target"
+          echo "$url"
+          for attempt in 1 2 3 4 5; do
+            status=$(curl -sS --max-time 25 -o "$RUNNER_TEMP/check.exe" -w '%{http_code}' "$url")
+            echo "GET $status"
+            if [ "$status" = 200 ]; then
+              echo "$digest  $RUNNER_TEMP/check.exe" | sha256sum -c -
+              curl -fsSI "$url" | grep -Ei '^(HTTP/|Content-Type:|Content-Length:|Location:)'
+              echo "[Direct installer]($url) · HTTP 200 · SHA-256 verified" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 6
+          done
+          exit 1
